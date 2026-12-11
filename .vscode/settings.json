@@ -1,0 +1,7 @@
+{
+    "editor.suggest.showStatusBar": false,
+    "workbench.view.showQuietly": {
+        "workbench.panel.output": false
+    },
+    "workbench.statusBar.visible": true
+}
