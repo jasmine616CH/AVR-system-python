@@ -26,7 +26,7 @@ async def test_readiness_reports_missing_internal_key():
     from server.main import create_app
 
     async with AsyncClient(
-        transport=ASGITransport(app=create_app(Settings(app_env="test", internal_service_key=""))),
+        transport=ASGITransport(app=create_app(Settings(_env_file=None, app_env="test", internal_service_key=""))),
         base_url="http://test",
     ) as client:
         response = await client.get("/health/ready")

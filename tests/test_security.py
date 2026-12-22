@@ -28,7 +28,7 @@ async def test_internal_route_fails_closed_without_configured_key():
     from server.main import create_app
 
     async with AsyncClient(
-        transport=ASGITransport(app=create_app(Settings(app_env="test", internal_service_key=""))),
+        transport=ASGITransport(app=create_app(Settings(_env_file=None, app_env="test", internal_service_key=""))),
         base_url="http://test",
     ) as client:
         response = await client.get("/api/v1/health", headers={"X-Service-Key": "anything"})

@@ -1,36 +1,7 @@
--- Idempotent initialization; the application holds a transaction advisory lock.
-CREATE SEQUENCE IF NOT EXISTS vehicle_state_revision_seq AS BIGINT;
-
-CREATE TABLE IF NOT EXISTS vehicle_events (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    event_id UUID NOT NULL UNIQUE,
-    event_key TEXT NOT NULL UNIQUE,
-    vehicle_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('telemetry', 'status')),
-    payload JSONB NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
-    received_at_ms BIGINT NOT NULL CHECK (received_at_ms >= 0),
-    telemetry_ts_ms BIGINT,
-    retained BOOLEAN NOT NULL DEFAULT FALSE,
-    CHECK ((kind = 'telemetry' AND telemetry_ts_ms IS NOT NULL)
-        OR (kind = 'status' AND telemetry_ts_ms IS NULL))
-);
-
-CREATE INDEX IF NOT EXISTS vehicle_events_history_idx
-    ON vehicle_events (vehicle_id, id DESC) WHERE kind = 'telemetry';
-CREATE INDEX IF NOT EXISTS vehicle_events_timestamp_idx
-    ON vehicle_events (vehicle_id, telemetry_ts_ms, id DESC)
-    WHERE kind = 'telemetry';
-
-CREATE TABLE IF NOT EXISTS vehicle_states (
-    vehicle_id TEXT PRIMARY KEY,
-    revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    state JSONB NOT NULL CHECK (jsonb_typeof(state) = 'object')
-);
-
--- Each committed snapshot remains recoverable until Redis accepts it or a newer
--- revision. Redis is only a cache; an outage never rolls back telemetry history.
-CREATE TABLE IF NOT EXISTS vehicle_cache_outbox (
-    revision BIGINT PRIMARY KEY CHECK (revision > 0),
-    vehicle_id TEXT NOT NULL REFERENCES vehicle_states(vehicle_id),
-    state JSONB NOT NULL CHECK (jsonb_typeof(state) = 'object')
-);
+-- Startup validation only. The application never creates telemetry tables.
+-- Run 003_consolidate_vehicle_history.sql with the migration account first.
+SELECT d.vehicle_id,d.vehicle_sn,d.protocol,d.endpoint_config,v.vehicel_id
+FROM vehicle.vehicle_device d JOIN vehicle.vehicel v ON v.vehicel_id=d.vehicle_id LIMIT 0;
+SELECT status_record_id,vehicle_id,online_status,run_status,location,
+       speed_mps,battery_pct,recorded_at,mqtt_data
+FROM vehicle.vehicle_status_history LIMIT 0;

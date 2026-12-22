@@ -84,7 +84,7 @@ async def test_disabled_runtime_fails_closed(client):
 
 
 async def test_enabled_runtime_opens_and_closes_resources():
-    store = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), flush_outbox=AsyncMock(return_value=0))
+    store = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), refresh_cache=AsyncMock(return_value=0))
     ingestor = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
     settings = Settings(_env_file=None, internal_service_key="key", vehicle_mqtt_enabled=True,
                         database_url="postgresql://unused", redis_url="redis://unused")
@@ -93,9 +93,12 @@ async def test_enabled_runtime_opens_and_closes_resources():
         assert store.open.await_count == 1
         assert ingestor.start.await_count == 1
         assert app.state.vehicle_runtime.store is store
+        runtime = app.state.vehicle_runtime
+        assert runtime.cache_task is not None
     assert ingestor.close.await_count == 1
     assert store.close.await_count == 1
     assert app.state.vehicle_runtime is None
+    assert runtime.cache_task.done()
 
 
 def test_enabling_ingestion_requires_dependencies_and_internal_auth():

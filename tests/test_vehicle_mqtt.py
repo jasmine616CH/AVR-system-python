@@ -267,3 +267,56 @@ def test_tls_and_credentials_are_passed_to_client(ingestor):
     client = factory.return_value
     client.username_pw_set.assert_called_once_with("ingest", "secret")
     client.tls_set.assert_called_once_with(ca_certs="ca.pem", certfile="client.pem", keyfile="client.key")
+
+
+async def test_unbound_message_retries_without_ack_and_other_vehicle_continues(ingestor):
+    from server.module.vehicle.mapper.business_status_mapper import VehicleBindingError
+    instance,client,store,_=ingestor
+    instance.settings=replace(instance.settings,queue_size=4)
+    instance.queue=queue.Queue(maxsize=4)
+    repaired=False
+    async def persist(event):
+        if event["vehicle_id"]=="car-1" and not repaired:
+            raise VehicleBindingError("unbound")
+    store.persist.side_effect=persist
+    instance.on_message(client,None,message(mid=1))
+    instance.on_message(client,None,message(mid=2,topic="vehicles/car-2/telemetry"))
+    async with consuming(instance):
+        await wait_until_drained(instance)
+        client.ack.assert_called_once_with(2,1)
+        assert len(instance.pending_bindings)==1
+        repaired=True
+        async def retried():
+            while instance.persisted<2:
+                await REAL_SLEEP(.01)
+        await asyncio.wait_for(retried(),timeout=3)
+        assert call(1,1) in client.ack.call_args_list
+        assert not instance.pending_bindings
+
+
+async def test_continuously_due_binding_retries_yield_to_registered_vehicles(ingestor):
+    from server.module.vehicle.mapper.business_status_mapper import VehicleBindingError
+    instance,client,store,_=ingestor
+    instance.settings=replace(instance.settings,queue_size=4)
+    instance.queue=queue.Queue(maxsize=4)
+    clock=SimpleNamespace(now=0)
+    attempts=[]
+    for index in range(3):
+        instance.pending_bindings.append((0,({"vehicle_id":f"pending-{index}"},index+10,1,instance.generation)))
+    async def persist(event):
+        attempts.append(event["vehicle_id"])
+        if event["vehicle_id"].startswith("pending-"):
+            clock.now+=2  # A whole retry rotation always exceeds the next deadline.
+            if len(attempts)>=9:
+                instance.stopping.set()
+            await REAL_SLEEP(0)
+            raise VehicleBindingError("still unbound")
+        instance.stopping.set()
+    store.persist.side_effect=persist
+    instance.on_message(client,None,message(mid=2,topic="vehicles/car-2/telemetry"))
+    fake_time=SimpleNamespace(monotonic=lambda:clock.now)
+    with patch("server.module.vehicle.service.mqtt_ingestor.time",fake_time):
+        async with consuming(instance) as task:
+            await asyncio.wait_for(task,timeout=1)
+    assert "car-2" in attempts
+    client.ack.assert_called_once_with(2,1)

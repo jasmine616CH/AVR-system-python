@@ -1,6 +1,6 @@
 # AVR Python Capability Service
 
-Internal FastAPI service called by the Java business backend. Java remains the owner of business data and browser-facing authorization.
+Internal FastAPI service and MQTT ingestion worker for the AVR platform. Python writes MQTT telemetry only into the existing vehicle.vehicle_status_history table; Java manages business APIs and browser authorization.
 
 ## Local setup
 
@@ -110,9 +110,13 @@ server/
 现有 `vehicle_server_mqtt` 的连接、协议和遥测存储已迁入 `server/module/vehicle`。数据流为：
 
 ```text
-小车 → MQTT broker → Python MQTT 接收队列 → 遥测 PostgreSQL / Redis
-                                            ↑
-前端 → Java（登录、菜单/区域权限、业务车辆绑定）→ 内部 HTTP 查询
+小车 → MQTT broker → Python 接收、校验、车辆绑定映射
+                              ↓
+             同一 PostgreSQL 状态历史记录：业务车辆状态 + MQTT 原始消息与合并状态
+                              ↓
+             vehicle.vehicle_status_history ← Java 原有数据库查询
+
+Python 内部 HTTP 状态/历史接口仍保留，用于查询原始 MQTT 数据和诊断。
 ```
 
 Python 不提供原服务的静态页面、浏览器 CORS 或匿名 WebSocket。Java 使用 `X-Service-Key` 调用内部接口，并可传递 `X-Trace-Id`。Python 响应沿用 `{code: 0, message, data, trace_id}`，Java 将成功响应转换为自己的 `code: 200` 格式。
@@ -123,21 +127,50 @@ Python 不提供原服务的静态页面、浏览器 CORS 或匿名 WebSocket。
 | `vehicle/dto/telemetry_dto.py` | 车端 JSON 严格校验模型 |
 | `vehicle/service/mqtt_ingestor.py` | MQTT 订阅、有界队列、提交后 ACK |
 | `vehicle/service/telemetry_protocol.py` | topic 校验、事件去重键、在线/过期判定 |
-| `vehicle/service/telemetry_runtime.py` | 连接、后台 outbox、启动和关闭 |
+| `vehicle/service/telemetry_runtime.py` | 连接、缓存重建、启动和关闭 |
 | `vehicle/service/telemetry_service.py` | 查询与异常转换 |
-| `vehicle/mapper/telemetry_mapper.py` | PostgreSQL 原始历史/最新状态、Redis 缓存与 outbox |
-| `vehicle/mapper/sql/001_init.sql` | 独立遥测库的幂等初始化 SQL，随 Python 包发布 |
+| `vehicle/mapper/telemetry_mapper.py` | 既有状态历史表的原始消息/最新状态查询及 Redis 缓存 |
+| `vehicle/mapper/business_status_mapper.py` | MQTT 设备到业务车辆的绑定解析、单位换算、直接写业务状态表 |
+| `vehicle/mapper/sql/001_init.sql` | 启动时只校验既有业务表，应用不自动建表 |
+| `vehicle/mapper/sql/003_consolidate_vehicle_history.sql` | 复用已注释状态历史表，补充可空原始消息字段并移除空的旧辅助表 |
 | `vehicle/vo/telemetry_vo.py` | 返回给 Java 的数据模型 |
 
 ### 配置与启动
 
 1. 安装更新后的依赖：`python -m pip install -e ".[dev]"`。
 2. 在 `.env` 设置 `INTERNAL_SERVICE_KEY`；Java 的 `PYTHON_INTERNAL_SERVICE_KEY` 必须与其一致。
-3. 创建独立 PostgreSQL 遥测数据库并填写 `DATABASE_URL`，例如 `postgresql://telemetry:密码@127.0.0.1:5432/avr_vehicle_telemetry`。该账号需有建表权限；首次启动会创建 `vehicle_events`、`vehicle_states`、`vehicle_cache_outbox` 及 revision sequence。禁止填写 Java 业务库地址。Redis 使用专用实例或逻辑库，通过 `REDIS_URL` 配置。
+3. 将 `DATABASE_URL` 指向 **Java 正在使用的 PostgreSQL 业务库**，保留 `VEHICLE_BUSINESS_WRITE_ENABLED=true`。先由迁移账号执行 `server/module/vehicle/mapper/sql/003_consolidate_vehicle_history.sql`。数据库须已有 PostGIS、`vehicle.vehicel`、`vehicle.vehicle_device`、`vehicle.vehicle_status_history` 及当前月份分区。应用启动只校验，不创建表。Redis 使用专用实例或逻辑库，通过 `REDIS_URL` 配置。
 4. 配置 `MQTT_HOST/PORT/USERNAME/PASSWORD`，订阅账号需能读取 `vehicles/+/telemetry` 和 `vehicles/+/status`，无需发布权限。远程连接按实际网络设置 TLS 和证书。
 5. 设置 `VEHICLE_MQTT_ENABLED=true`，使用单 worker 启动：`python -m uvicorn server.main:app --host 127.0.0.1 --port 8000 --workers 1`。
 
 默认关闭 MQTT，基础健康服务仍可启动；关闭时车辆接口返回 503。启用后 PostgreSQL 启动失败会阻止应用就绪，Redis 缓存故障保留 PostgreSQL 查询回退；MQTT 订阅断开和 Redis 故障都会使 readiness 返回 503。每个运行实例须使用唯一 `MQTT_CLIENT_ID`；当前架构不支持通过增加 Uvicorn worker 扩展 MQTT 消费。
+
+为 Python 使用独立数据库账号，仅授予 `vehicle` schema 的 USAGE、车辆档案和连接配置的 SELECT、绑定行锁所需的 `vehicle.vehicle_device` UPDATE、`vehicle.vehicle_status_history` SELECT/INSERT 及其 identity 序列 USAGE；保留 PostGIS 所在 `public` 的 USAGE。运行账号不需要建表权限或表所有权。旧的独立原始库模式已取消，启用 MQTT 时不允许 `VEHICLE_BUSINESS_WRITE_ENABLED=false`。
+
+以已加注释的四张业务表为准：`vehicel`、`vehicle_device`、`vehicle_command`、`vehicle_status_history`。原始消息与合并状态统一保存到状态历史表带中文注释的可空 `mqtt_data` 字段；Redis 只缓存。删除 `vehicle_events`、`vehicle_states`、`vehicle_cache_outbox`、`vehicle_business_outbox`，不再另建状态或 outbox 表。迁移拒绝删除有数据的辅助表，必须先导出/迁移，避免静默丢数据。完整说明见 [数据库调整文档](docs/vehicle-schema-migration.md)。
+
+### 自动入库与字段对应
+
+数据收到后立即尝试写库，不需要 Java 发起 HTTP 查询来触发。两端使用同一套映射规则：从 `vehicle.vehicle_device` 读取 MQTT 协议记录，`endpoint_config.mqtt_vehicle_id` 优先，缺省时使用 `vehicle_sn`；显式空值或非字符串不回退。只有唯一匹配且已绑定真实车辆档案时才写入业务表。
+
+| MQTT 数据 | 业务库 `vehicle.vehicle_status_history` |
+| --- | --- |
+| topic 设备 ID | 根据厂商绑定解析为数值型 `vehicle_id` |
+| 有效在线判定 | `online_status`，在线 1、离线 2；过期消息不会被当作当前在线 |
+| 未提供运行状态 | `run_status=0`（未知），不根据速度推测 |
+| `position.lng` / `position.lat` | `location`，WGS84 PostGIS `geography(Point,4326)`；经度在前 |
+| `speed`（km/h） | 除以 3.6，四舍五入为 3 位小数后写 `speed_mps` |
+| `battery` | 四舍五入为 2 位小数后写 `battery_pct` |
+| 入库时刻 | 省略 `recorded_at`，仍由 PostgreSQL `clock_timestamp()` 生成 |
+| `payload.ts`、里程、航向及完整消息 | 保存于 `vehicle.vehicle_status_history.mqtt_data.event`，保留完整原始信息 |
+
+可选字段未上报就写 NULL，零值正常保存。每条消息只写一条状态历史：原始消息在 `mqtt_data.event`，按独立时间合并后的完整快照在 `mqtt_data.state`。源事件键用于事务内去重，同设备并发通过 PostgreSQL advisory lock 串行化。`status_record_id` 同时作为 Redis 缓存版本，不再使用辅助序列。
+
+晚到、桥接 connected=true 等不应刷新业务当前状态的消息仍保留原始数据，但标记 `mqtt_data.business_status=false`。Java 的最新状态、轨迹查询排除这类行；非 MQTT 的既有记录 mqtt_data 为空，继续正常查询。速度超过业务列精度时保留原始值，业务数值留空并标记为非当前状态，不静默截断。
+
+设备未绑定或绑定歧义时不写入错误车辆、不确认 MQTT QoS1；消费者放入有界待绑定重试队列，每秒重试，正常容量下不阻塞其他已绑定设备。队列达到上限时施加背压。`binding_pending` 显示内存待绑定条数。崩溃后的 QoS1 恢复依赖 broker 的持久会话与未确认消息；QoS0 不保证重放。不会把入站遥测写入 `vehicle_command`，该表只保存下发指令。
+
+SQL 异常时事务回滚并重试，提交后才确认 QoS1。Redis 失败不回滚 SQL；定时刷新、重启及查询时均可从状态历史重建缓存。实时/原始历史 HTTP 格式保持兼容；历史时间过滤仍针对源 `payload.ts`。
 
 ### 内部 API
 
@@ -148,7 +181,7 @@ Python 不提供原服务的静态页面、浏览器 CORS 或匿名 WebSocket。
 | `GET /api/v1/vehicle/telemetry` | 全部设备快照，data 为 `{type, ts, vehicles}`；仅面向可信 Java 服务 |
 | `GET /api/v1/vehicle/telemetry/{vehicle_id}` | 单车状态，无数据返回 404 |
 | `GET /api/v1/vehicle/telemetry/{vehicle_id}/history` | `start_ms`、`end_ms` 可选，采样毫秒时间双端包含；limit 默认 100，最大 1000，按入库 ID 倒序 |
-| `GET /api/v1/vehicle/health` | PostgreSQL、Redis、MQTT 订阅、队列、拒收和 QoS0 丢弃计数 |
+| `GET /api/v1/vehicle/health` | PostgreSQL、Redis、MQTT 订阅、队列、拒收、QoS0 丢弃计数、待绑定数量 |
 
 这里 `vehicle_id` 是 topic 中的设备 ID（1–64 位字母、数字、下划线或连字符），与 Java 数值型业务车辆 ID 分开。Java 在厂商 `vehicle_device.endpoint_config` 读取 `mqtt_vehicle_id`；缺省时使用已绑定的 `vehicle_sn`。Java 对外接口为 `/api/vehicles/{业务车辆ID}/telemetry` 及其 `/history`，对接说明位于 Java 项目的 `docs/vehicle-telemetry-api.md`。
 
@@ -162,10 +195,12 @@ Python 不提供原服务的静态页面、浏览器 CORS 或匿名 WebSocket。
 
 `ts` 为 Unix 毫秒，speed 为 **km/h**，mileage 为 km，battery 为百分比，坐标为 WGS84；没有上报的值不补零。`online`、`bridge_connected`、`stale`、`position_stale` 分别表达有效在线状态、桥接状态、遥测过期、坐标过期。最新位置独立保留，迟到遥测不会覆盖更新状态；retained telemetry 拒收，retained connected=true 不能证明在线。
 
-数据库提交后才 ACK QoS1，原始历史、最新状态和缓存 outbox 在同一事务落库；Redis 故障可恢复。上游 QoS0 在断网或队列溢出时仍可能丢失，服务端 QoS1 订阅不会提升上游可靠性。历史默认不自动清理，需由部署方设置备份与保留周期。原 MQTT 项目及其前端演示文件保留在原目录，不作为本服务运行依赖。
+数据库提交后才 ACK QoS1；原始消息、合并状态与业务字段保存在同一条状态历史，Redis 故障可从历史表恢复。上游 QoS0 在断网或队列溢出时仍可能丢失，服务端 QoS1 订阅不会提升上游可靠性。历史默认不自动清理，需由部署方设置备份与保留周期。原 MQTT 项目及其前端演示文件保留在原目录，不作为本服务运行依赖。
 
 运行 `python -m pytest` 验证基础服务、协议、状态合并、存储事务、Redis Lua CAS、MQTT 和内部接口。数据库替身及 loopback MQTT 测试不能代替真实 PostgreSQL/Redis/broker 和实车验收。
 
+真实 PostgreSQL/PostGIS 测试：将 `AVR_BUSINESS_TEST_DATABASE_URL` 指向专门的测试集群（账号须有 CREATEDB、安装 PostGIS 的权限），运行 `python -m pytest tests/test_business_postgres.py`。同时验证 schema 迁移时，运行 `python -m pytest tests/test_business_postgres.py tests/test_vehicle_schema.py`；其中权限用例还需 CREATEROLE 或超级用户权限，测试会创建并清理临时受限账号。每项测试创建唯一临时数据库并在结束后删除该库，不修改指定连接中的已有表。普通 `pytest` 未设置变量时跳过这些测试。本地 `.env` 启用了 MQTT 时，基础单元测试进程应设置 `VEHICLE_MQTT_ENABLED=false`，专门的 MQTT 用例会自行启用所需配置。
+
 ## Service boundary
 
-The service exposes internal capability APIs and owns a dedicated MQTT telemetry store. Java owns business data, browser authentication and region authorization. Python does not connect to the Java business database or expose browser-facing telemetry endpoints.
+Python directly persists validated vehicle data into the shared business PostgreSQL database, including the existing vehicle status table. Java owns vehicle registration, business APIs, browser authentication and region authorization. Python retains internal telemetry APIs for raw data queries and diagnostics.

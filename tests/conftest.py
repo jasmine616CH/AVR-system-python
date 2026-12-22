@@ -8,6 +8,7 @@ from server.main import create_app
 @pytest.fixture
 async def client() -> AsyncClient:
     settings = Settings(
+        _env_file=None,
         app_env="test",
         internal_service_key="test-service-secret",
     )

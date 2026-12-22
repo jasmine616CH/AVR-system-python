@@ -7,6 +7,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from server.schemas.common import ApiResponse
+from server.core.logging_config import operation_log
+from server.core.result_code import ResultCode
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +19,7 @@ def _error_response(
     message: str,
     data: Any = None,
 ) -> JSONResponse:
+    request.state.result_message = message
     body = ApiResponse[Any](
         code=status_code,
         message=message,
@@ -42,5 +45,6 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("Unhandled request failure trace_id=%s", getattr(request.state, "trace_id", ""))
+        operation_log(logger, ResultCode.INTERNAL_ERROR,
+                      f"exception={type(exc).__name__} trace_id={getattr(request.state, 'trace_id', '')}")
         return _error_response(request, 500, "Internal server error", None)

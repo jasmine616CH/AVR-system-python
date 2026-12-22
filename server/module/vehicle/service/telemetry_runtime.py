@@ -3,6 +3,8 @@ import asyncio
 import logging
 
 from server.core.config import Settings
+from server.core.logging_config import operation_log
+from server.core.result_code import ResultCode
 from server.module.vehicle.mapper.telemetry_mapper import Store
 from server.module.vehicle.service.mqtt_ingestor import Ingestor
 
@@ -12,7 +14,8 @@ logger = logging.getLogger(__name__)
 class TelemetryRuntime:
     def __init__(self, settings: Settings, store_factory=Store, ingestor_factory=Ingestor):
         self.settings = settings
-        self.store = store_factory(settings.database_url, settings.redis_url)
+        self.store = store_factory(settings.database_url, settings.redis_url,
+                                   settings.vehicle_business_write_enabled, settings.telemetry_stale_s)
         self.ingestor = None
         self.ingestor_factory = ingestor_factory
         self.cache_task = None
@@ -21,17 +24,17 @@ class TelemetryRuntime:
         await self.store.open()
         self.ingestor = self.ingestor_factory(self.settings, self.store)
         await self.ingestor.start()
-        self.cache_task = asyncio.create_task(self._flush_cache(), name="vehicle-redis-outbox")
+        self.cache_task = asyncio.create_task(self._refresh_cache(), name="vehicle-cache-refresh")
 
-    async def _flush_cache(self):
+    async def _refresh_cache(self):
         while True:
             try:
-                count = await self.store.flush_outbox()
-                await asyncio.sleep(.01 if count else .25)
+                await self.store.refresh_cache()
+                await asyncio.sleep(1)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.warning("Vehicle cache retry (%s)", type(error).__name__)
+                operation_log(logger, ResultCode.CACHE_RETRY, f"exception={type(error).__name__}")
                 await asyncio.sleep(1)
 
     async def health(self):
@@ -39,13 +42,15 @@ class TelemetryRuntime:
         checks.update(mqtt=bool(self.ingestor and self.ingestor.connected),
                       ingest_queue=self.ingestor.queue.qsize() if self.ingestor else 0,
                       rejected=self.ingestor.rejected if self.ingestor else 0,
-                      dropped_qos0=self.ingestor.dropped_qos0 if self.ingestor else 0)
+                      dropped_qos0=self.ingestor.dropped_qos0 if self.ingestor else 0,
+                      binding_pending=len(getattr(self.ingestor,"pending_bindings",())) if self.ingestor else 0)
         return checks
 
     async def close(self):
-        if self.cache_task:
-            self.cache_task.cancel()
-            await asyncio.gather(self.cache_task, return_exceptions=True)
+        tasks = [self.cache_task] if self.cache_task else []
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         try:
             if self.ingestor:
                 await self.ingestor.close()

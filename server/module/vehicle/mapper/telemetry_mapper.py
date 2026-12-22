@@ -1,8 +1,6 @@
-"""PostgreSQL history and snapshots with a replayable, revisioned Redis cache.
+"""Use the commented vehicle status history as the only telemetry store.
 
-``persist`` commits only PostgreSQL work. Call ``flush_outbox`` regularly from
-the service worker; Redis failures leave the durable outbox available to retry.
-No cache key expires, so the last known position survives vehicle disconnects.
+Redis is a rebuildable cache. No raw-event, snapshot or outbox tables are used.
 """
 
 from __future__ import annotations
@@ -10,16 +8,23 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import logging
-from pathlib import Path
 from typing import Any, Mapping
-from uuid import UUID
+
+from server.module.vehicle.mapper.business_status_mapper import BusinessStatusMapper
 
 
 logger = logging.getLogger(__name__)
-CACHE_KEY = "vehicle:latest"
+CACHE_KEY = "vehicle:status:latest"
 MAX_HISTORY_LIMIT = 1000
-MAX_OUTBOX_LIMIT = 1000
-
+# 只校验现有共享表，不创建或修改数据库对象，也不依赖外部初始化 SQL 文件。
+_SCHEMA_VALIDATION = """
+SELECT d.vehicle_id, d.vehicle_sn, d.protocol, d.endpoint_config, v.vehicel_id
+FROM vehicle.vehicle_device d
+JOIN vehicle.vehicel v ON v.vehicel_id = d.vehicle_id LIMIT 0;
+SELECT status_record_id, vehicle_id, online_status, run_status, location,
+       speed_mps, battery_pct, recorded_at, mqtt_data
+FROM vehicle.vehicle_status_history LIMIT 0;
+"""
 # Compare decimal strings rather than Lua doubles: PostgreSQL revisions are
 # signed 64-bit integers and may eventually exceed exact IEEE-754 precision.
 _CACHE_CAS = r'''
@@ -106,46 +111,32 @@ def _merge_state(current: Mapping[str, Any] | None, event: Mapping[str, Any]) ->
 
 
 class Store:
-    """A single-process store; concurrent workers share PostgreSQL row locks."""
-
-    def __init__(self, database_url: str, redis_url: str) -> None:
+    def __init__(self, database_url: str, redis_url: str,
+                 business_write_enabled: bool = True, stale_s: float = 15.0) -> None:
+        if not business_write_enabled:
+            raise ValueError("Telemetry now requires the shared vehicle business schema")
         self.database_url = database_url
         self.redis_url = redis_url
         self._pool: Any = None
         self._redis: Any = None
+        self.business_mapper = BusinessStatusMapper(stale_s)
 
     async def open(self) -> None:
         if self._pool is not None:
             return
-        # Deferred imports keep pure state tests usable without service extras.
         import asyncpg
         from redis.asyncio import Redis
-
         try:
             self._pool = await asyncpg.create_pool(
-                self.database_url,
-                min_size=1,
-                max_size=5,
-                timeout=10,
+                self.database_url, min_size=1, max_size=5, timeout=10,
                 command_timeout=30,
-            )
-            schema = (Path(__file__).resolve().parent / "sql" / "001_init.sql").read_text(
-                encoding="utf-8"
+                server_settings={"search_path": "vehicle,public", "timezone": "UTC"},
             )
             async with self._pool.acquire() as connection:
-                async with connection.transaction():
-                    await connection.execute(
-                        "SELECT pg_advisory_xact_lock(hashtext('vehicle_mqtt_server.schema.v1'))"
-                    )
-                    await connection.execute(schema)
-            self._redis = Redis.from_url(
-                self.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=2,
-                socket_timeout=2,
-                retry_on_timeout=False,
-            )
-            await self._repair_cache()
+                await connection.execute(_SCHEMA_VALIDATION)
+            self._redis = Redis.from_url(self.redis_url, decode_responses=True,
+                socket_connect_timeout=2, socket_timeout=2, retry_on_timeout=False)
+            await self.refresh_cache()
         except BaseException:
             await self.close()
             raise
@@ -166,203 +157,108 @@ class Store:
         return self._pool
 
     async def persist(self, event: dict) -> None:
-        """Atomically deduplicate history, merge the snapshot, and enqueue Redis.
-
-        Revisions are allocated *after* locking the vehicle, independently of
-        event IDs, because concurrent insert order need not equal commit order.
-        """
-        payload = event["payload"]
-        timestamp = payload["ts"] if event["kind"] == "telemetry" else None
         async with self._require_pool().acquire() as connection:
             async with connection.transaction():
-                event_id = await connection.fetchval(
-                    """INSERT INTO vehicle_events
-                       (event_id, event_key, vehicle_id, kind, payload,
-                        received_at_ms, telemetry_ts_ms, retained)
-                       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
-                       ON CONFLICT DO NOTHING RETURNING id""",
-                    UUID(event["event_id"]),
-                    event["event_key"],
+                # Serialize each topic before reading its last state or checking
+                # dedup, including when registry bindings change between reports.
+                await connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('avr.mqtt.' || $1::text,0))",
                     event["vehicle_id"],
-                    event["kind"],
-                    _encode(payload),
-                    event["received_at_ms"],
-                    timestamp,
-                    event["retained"],
                 )
-                if event_id is None:
+                vehicle_id = await self.business_mapper.binding(connection, event["vehicle_id"])
+                duplicate = await connection.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM vehicle.vehicle_status_history "
+                    "WHERE mqtt_data #>> '{event,event_key}' = $1)", event["event_key"],
+                )
+                if duplicate:
                     return
-                vehicle_id = event["vehicle_id"]
-                await connection.execute(
-                    """INSERT INTO vehicle_states (vehicle_id, state)
-                       VALUES ($1, $2::jsonb) ON CONFLICT (vehicle_id) DO NOTHING""",
-                    vehicle_id,
-                    _encode(_empty_state(vehicle_id)),
-                )
                 row = await connection.fetchrow(
-                    "SELECT state FROM vehicle_states WHERE vehicle_id = $1 FOR UPDATE",
-                    vehicle_id,
+                    "SELECT mqtt_data->'state' AS state FROM vehicle.vehicle_status_history "
+                    "WHERE mqtt_data #>> '{event,vehicle_id}' = $1 "
+                    "ORDER BY status_record_id DESC,recorded_at DESC LIMIT 1", event["vehicle_id"],
                 )
-                state = _encode(_merge_state(_decode(row["state"]), event))
-                revision = await connection.fetchval(
-                    """UPDATE vehicle_states
-                       SET state = $2::jsonb, revision = nextval('vehicle_state_revision_seq')
-                       WHERE vehicle_id = $1 RETURNING revision""",
-                    vehicle_id,
-                    state,
-                )
-                await connection.execute(
-                    """INSERT INTO vehicle_cache_outbox (revision, vehicle_id, state)
-                       VALUES ($1, $2, $3::jsonb)""",
-                    revision,
-                    vehicle_id,
-                    state,
-                )
+                old = _decode(row["state"]) if row else _empty_state(event["vehicle_id"])
+                state = _merge_state(old, event)
+                if event["kind"] == "telemetry":
+                    business_status = (old["telemetry"], old["received_at_ms"]) != (state["telemetry"],state["received_at_ms"])
+                else:
+                    business_status = (event["payload"]["connected"] is False and
+                        (old["bridge_connected"],old["bridge_received_at_ms"]) !=
+                        (state["bridge_connected"],state["bridge_received_at_ms"]))
+                revision = await self.business_mapper.write(
+                    connection, vehicle_id, event, state, business_status)
+        # Never fail a committed SQL transaction because of a disposable cache.
+        try:
+            await self._apply_cache(event["vehicle_id"], revision, state)
+        except Exception:
+            logger.warning("Redis update deferred; status history remains authoritative")
 
     async def _apply_cache(self, vehicle_id: str, revision: int, state: dict) -> None:
         if self._redis is None:
             raise RuntimeError("Redis client is not initialized")
-        await self._redis.eval(
-            _CACHE_CAS,
-            1,
-            CACHE_KEY,
-            vehicle_id,
-            str(revision),
-            _encode({"revision": revision, "state": state}),
-        )
+        await self._redis.eval(_CACHE_CAS,1,CACHE_KEY,vehicle_id,str(revision),
+                              _encode({"revision":revision,"state":state}))
 
     async def _snapshot_rows(self) -> list:
         async with self._require_pool().acquire() as connection:
             return await connection.fetch(
-                "SELECT vehicle_id, revision, state FROM vehicle_states ORDER BY vehicle_id"
+                "SELECT DISTINCT ON (mqtt_data #>> '{event,vehicle_id}') "
+                "mqtt_data #>> '{event,vehicle_id}' AS vehicle_id, "
+                "status_record_id AS revision,mqtt_data->'state' AS state "
+                "FROM vehicle.vehicle_status_history WHERE mqtt_data ? 'state' "
+                "ORDER BY mqtt_data #>> '{event,vehicle_id}',status_record_id DESC,recorded_at DESC"
             )
 
-    async def _repair_cache(self) -> None:
-        rows = await self._snapshot_rows()
-        try:
-            if self._redis is None:
-                return
-            await self._redis.ping()
-            for row in rows:
-                await self._apply_cache(row["vehicle_id"], row["revision"], _decode(row["state"]))
-        except Exception:
-            # PostgreSQL remains writable and the durable outbox can recover.
-            logger.warning("Redis snapshot repair deferred; PostgreSQL remains authoritative")
-
-    async def flush_outbox(self, limit: int = 100) -> int:
-        """Apply and remove up to ``limit`` snapshots; leave failures for retry.
-
-        SKIP LOCKED allows multiple flushers. A Redis CAS prevents an older
-        batch or startup repair from overwriting a newer committed snapshot.
-        A crash after HSET but before SQL commit is harmless on replay.
-        """
-        limit = max(0, min(int(limit), MAX_OUTBOX_LIMIT))
-        if not limit or self._redis is None:
-            return 0
+    async def refresh_cache(self) -> int:
         completed = 0
-        async with self._require_pool().acquire() as connection:
-            async with connection.transaction():
-                rows = await connection.fetch(
-                    """SELECT revision, vehicle_id, state FROM vehicle_cache_outbox
-                       ORDER BY revision LIMIT $1 FOR UPDATE SKIP LOCKED""",
-                    limit,
-                )
-                for row in rows:
-                    try:
-                        await self._apply_cache(
-                            row["vehicle_id"], row["revision"], _decode(row["state"])
-                        )
-                    except Exception:
-                        logger.warning("Redis outbox flush deferred; pending snapshots retained")
-                        break
-                    await connection.execute(
-                        "DELETE FROM vehicle_cache_outbox WHERE revision = $1", row["revision"]
-                    )
-                    completed += 1
+        for row in await self._snapshot_rows():
+            try:
+                await self._apply_cache(row["vehicle_id"],row["revision"],_decode(row["state"]))
+                completed += 1
+            except Exception:
+                logger.warning("Redis refresh deferred; status history remains authoritative")
+                break
         return completed
 
     async def list_states(self) -> list[dict]:
-        """Unwrap cached snapshots, repairing missing/stale entries from SQL.
-
-        Check PostgreSQL revisions on each list so a partial Redis restart or
-        an outstanding outbox cannot hide vehicles or keep stale liveness.
-        Cache failures fall back to the already committed SQL snapshots.
-        """
         rows = await self._snapshot_rows()
-        cached = {}
-        if self._redis is not None:
+        states = [_decode(row["state"]) for row in rows]
+        for row,state in zip(rows,states):
             try:
-                cached = await self._redis.hgetall(CACHE_KEY)
+                await self._apply_cache(row["vehicle_id"],row["revision"],state)
             except Exception:
-                logger.warning("Redis state read failed; serving PostgreSQL snapshots")
-        states = []
-        cache_writable = self._redis is not None
-        for row in rows:
-            state = _decode(row["state"])
-            envelope = None
-            try:
-                raw = cached.get(row["vehicle_id"])
-                if raw is not None:
-                    envelope = _decode(raw)
-                    revision = envelope["revision"]
-                    if type(revision) is not int or revision < 0:
-                        envelope = None
-                    elif revision >= row["revision"]:
-                        candidate = _decode(envelope["state"])
-                        if set(candidate) == set(state) and candidate["vehicle_id"] == row["vehicle_id"]:
-                            states.append(candidate)
-                            continue
-            except (ValueError, TypeError, KeyError):
-                envelope = None
-            states.append(state)
-            if cache_writable:
-                try:
-                    await self._apply_cache(row["vehicle_id"], row["revision"], state)
-                except Exception:
-                    cache_writable = False
+                break
         return states
 
-    async def history(
-        self, vehicle_id: str, start_ms: int | None, end_ms: int | None, limit: int
-    ) -> list[dict]:
-        """Return telemetry by descending event ID, filtering source GPS/time ts.
-
-        Both timestamp bounds are inclusive; ``None`` leaves that side open.
-        The hard limit bounds API memory even if callers bypass HTTP validation.
-        """
-        limit = max(0, min(int(limit), MAX_HISTORY_LIMIT))
-        if not limit or (start_ms is not None and end_ms is not None and start_ms > end_ms):
+    async def history(self, vehicle_id: str, start_ms: int | None,
+                      end_ms: int | None, limit: int) -> list[dict]:
+        limit = max(0,min(int(limit),MAX_HISTORY_LIMIT))
+        if not limit or (start_ms is not None and end_ms is not None and start_ms>end_ms):
             return []
         async with self._require_pool().acquire() as connection:
             rows = await connection.fetch(
-                """SELECT id, vehicle_id, received_at_ms, payload, retained
-                   FROM vehicle_events
-                   WHERE vehicle_id = $1 AND kind = 'telemetry'
-                     AND ($2::bigint IS NULL OR telemetry_ts_ms >= $2)
-                     AND ($3::bigint IS NULL OR telemetry_ts_ms <= $3)
-                   ORDER BY id DESC LIMIT $4""",
-                vehicle_id,
-                start_ms,
-                end_ms,
-                limit,
+                "SELECT status_record_id AS id,mqtt_data->'event' AS event "
+                "FROM vehicle.vehicle_status_history "
+                "WHERE mqtt_data #>> '{event,vehicle_id}'=$1 "
+                "AND mqtt_data #>> '{event,kind}'='telemetry' "
+                "AND ($2::bigint IS NULL OR (mqtt_data #>> '{event,payload,ts}')::bigint >= $2) "
+                "AND ($3::bigint IS NULL OR (mqtt_data #>> '{event,payload,ts}')::bigint <= $3) "
+                "ORDER BY status_record_id DESC,recorded_at DESC LIMIT $4",
+                vehicle_id,start_ms,end_ms,limit,
             )
-        return [
-            {
-                "id": row["id"],
-                "vehicle_id": row["vehicle_id"],
-                "received_at_ms": row["received_at_ms"],
-                "payload": _decode(row["payload"]),
-                "retained": row["retained"],
-            }
-            for row in rows
-        ]
+        result = []
+        for row in rows:
+            event = _decode(row["event"])
+            result.append({"id":row["id"],"vehicle_id":event["vehicle_id"],
+                "received_at_ms":event["received_at_ms"],"payload":event["payload"],"retained":event["retained"]})
+        return result
 
     async def health(self) -> dict:
         postgres_ok = redis_ok = False
         if self._pool is not None:
             try:
                 async with self._pool.acquire() as connection:
-                    postgres_ok = await connection.fetchval("SELECT 1") == 1
+                    postgres_ok = await connection.fetchval("SELECT 1 FROM vehicle.vehicle_status_history LIMIT 1") in (None,1)
             except Exception:
                 pass
         if self._redis is not None:
@@ -370,4 +266,4 @@ class Store:
                 redis_ok = bool(await self._redis.ping())
             except Exception:
                 pass
-        return {"postgres": postgres_ok, "redis": redis_ok}
+        return {"postgres":postgres_ok,"redis":redis_ok}

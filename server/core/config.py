@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
     internal_service_key: str = Field(default="", repr=False)
     vehicle_mqtt_enabled: bool = False
+    vehicle_business_write_enabled: bool = True
     database_url: str = Field(default="", repr=False)
     redis_url: str = Field(default="", repr=False)
     mqtt_host: str = Field(default="127.0.0.1", min_length=1)
@@ -34,6 +35,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_vehicle_settings(self):
+        if self.vehicle_mqtt_enabled and not self.vehicle_business_write_enabled:
+            raise ValueError("Vehicle telemetry requires the shared vehicle business schema")
         if self.vehicle_mqtt_enabled and not all(
             value.strip() for value in (self.database_url, self.redis_url, self.internal_service_key)
         ):
