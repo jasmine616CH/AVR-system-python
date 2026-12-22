@@ -201,6 +201,58 @@ SQL 异常时事务回滚并重试，提交后才确认 QoS1。Redis 失败不�
 
 真实 PostgreSQL/PostGIS 测试：将 `AVR_BUSINESS_TEST_DATABASE_URL` 指向专门的测试集群（账号须有 CREATEDB、安装 PostGIS 的权限），运行 `python -m pytest tests/test_business_postgres.py`。同时验证 schema 迁移时，运行 `python -m pytest tests/test_business_postgres.py tests/test_vehicle_schema.py`；其中权限用例还需 CREATEROLE 或超级用户权限，测试会创建并清理临时受限账号。每项测试创建唯一临时数据库并在结束后删除该库，不修改指定连接中的已有表。普通 `pytest` 未设置变量时跳过这些测试。本地 `.env` 启用了 MQTT 时，基础单元测试进程应设置 `VEHICLE_MQTT_ENABLED=false`，专门的 MQTT 用例会自行启用所需配置。
 
+## 单圈实际运行路线 CSV
+
+服务支持按小车上报的任务执行 ID 和当前圈数保存运行路线，每圈一个 CSV，原有数据库状态和原始遥测继续按原流程保存。默认启用 `ROUTE_CSV_ENABLED=true`。没有任务/圈数的旧消息仍正常入库，不生成路线 CSV。文件默认位于项目 `data/route_csv`（可通过 `ROUTE_CSV_DIRECTORY` 修改），不纳入 Git。
+
+车端沿用原 telemetry topic，在 `payload` 中增加成对字段：
+
+```json
+{
+  "type": "telemetry",
+  "payload": {
+    "ts": 1793520000000,
+    "online": true,
+    "task_id": "run-20261218-001",
+    "lap": 1,
+    "position": {"lat": 30.6586, "lng": 104.0648, "heading": 90.0},
+    "speed": 8.2
+  }
+}
+```
+
+`task_id` 支持非负整数或 1–64 位字母、数字、下划线、连字符；`lap` 支持从 0 或 1 开始的整数，也接受字段名 `current_lap`。同次执行中保持任务 ID 不变并单调增加圈数。重复执行同一计划时，请使用新的任务执行 ID，避免与上次的同一圈混淆。示例时间戳仅说明格式，实际发送必须使用车辆当前采样毫秒时间。
+
+- 收到第一条带任务/圈数的消息开始记录；只把该消息中实际提供且 online=true 的坐标加入路线，不复用上一条坐标。
+- 从第 1 圈变成第 2 圈时，封存第 1 圈；第 2 圈的消息只属于新圈。没有坐标的心跳也可以触发换圈。
+- 文件按采样时间排序并按消息去重。已封存圈的迟到消息不会更改文件，仍按现有流程入库。
+- 最后一圈没有后续圈数变化时，需要任务完成流程调用下面的完成接口。停车、离线和关闭服务不自动认定一圈结束；未结束就换任务的圈标为 interrupted，不生成完整圈 CSV。
+- 活动圈数据保存在本地 `recordings.sqlite3` 恢复日志，重启继续同一圈。完成时生成 UTF-8 BOM CSV，临时文件写完并同步后原子替换；请持久化并备份整个路线目录。该日志不会创建或修改业务库中的表。
+
+CSV 包含 `vehicle_id,task_id,lap,sample_ts_ms,received_at_ms,longitude,latitude,heading_deg,speed_kmh,mileage_km,battery_pct`，经纬度为 WGS84，速度 km/h，缺失可选值留空。文件名为服务端生成的记录 ID，列表返回其所属车辆、任务、圈数和点数。
+
+以下为仅供 Java/受信任调用方访问的内部接口，均需 `X-Service-Key`；此处车辆 ID 是 MQTT 设备 ID，例如 `vehicle_001`。Java 对外暴露接口时仍须执行既有车辆/区域权限校验。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/v1/vehicle/routes/{vehicle_id}` | 最近 100 条圈记录，含活动圈与状态 |
+| `POST /api/v1/vehicle/routes/{vehicle_id}/complete` | 结束最后一圈，JSON 为 `{"task_id":"run-20261218-001","lap":1}`；可重复调用 |
+| `GET /api/v1/vehicle/routes/{vehicle_id}/{recording_id}/csv` | 下载已完成圈的 CSV；recording_id 来自列表/完成响应 |
+
+例如在 PowerShell 手工封存最后一圈（密钥替换为本地实际值）：
+
+```powershell
+$headers = @{ "X-Service-Key" = "你的内部密钥" }
+$body = @{ task_id = "run-20261218-001"; lap = 1 } | ConvertTo-Json
+$result = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/vehicle/routes/vehicle_001/complete" -Headers $headers -ContentType "application/json" -Body $body
+$recordingId = $result.data.recording_id
+Invoke-WebRequest -Uri "http://127.0.0.1:8000/api/v1/vehicle/routes/vehicle_001/$recordingId/csv" -Headers $headers -OutFile "本圈路线.csv"
+```
+
+没有记录返回 404；记录未完成、中断或没有有效坐标时返回 409；路线存储不可用返回 503。单 worker 运行，同一文件目录不能被多个服务实例同时采集。数据库提交后才记录路线恢复日志，两者均完成后确认 QoS1；导出文件被占用等错误由独立任务每秒重试，不影响其他车辆记录。恢复日志本身无法写入时暂缓确认并重试，不回滚已提交的业务历史。QoS0 断网/崩溃/溢出仍可能丢点，开始接收之前或晚于封存到达的坐标不会被补成完整路线。
+
+详细边界与恢复设计见 [单圈路线说明](docs/lap-route-csv.md)。
+
 ## Service boundary
 
 Python directly persists validated vehicle data into the shared business PostgreSQL database, including the existing vehicle status table. Java owns vehicle registration, business APIs, browser authentication and region authorization. Python retains internal telemetry APIs for raw data queries and diagnostics.

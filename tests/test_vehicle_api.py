@@ -83,11 +83,12 @@ async def test_disabled_runtime_fails_closed(client):
     assert result.json()["code"] == 503
 
 
-async def test_enabled_runtime_opens_and_closes_resources():
+async def test_enabled_runtime_opens_and_closes_resources(tmp_path):
     store = SimpleNamespace(open=AsyncMock(), close=AsyncMock(), refresh_cache=AsyncMock(return_value=0))
     ingestor = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
     settings = Settings(_env_file=None, internal_service_key="key", vehicle_mqtt_enabled=True,
-                        database_url="postgresql://unused", redis_url="redis://unused")
+                        database_url="postgresql://unused", redis_url="redis://unused",
+                        route_csv_directory=tmp_path)
     app = create_app(settings, store_factory=lambda *_: store, ingestor_factory=lambda *_: ingestor)
     async with app.router.lifespan_context(app):
         assert store.open.await_count == 1
@@ -95,10 +96,13 @@ async def test_enabled_runtime_opens_and_closes_resources():
         assert app.state.vehicle_runtime.store is store
         runtime = app.state.vehicle_runtime
         assert runtime.cache_task is not None
+        assert runtime.route_task is not None
+        assert ingestor.route_recorder is runtime.route_recorder
     assert ingestor.close.await_count == 1
     assert store.close.await_count == 1
     assert app.state.vehicle_runtime is None
     assert runtime.cache_task.done()
+    assert runtime.route_task.done()
 
 
 def test_enabling_ingestion_requires_dependencies_and_internal_auth():

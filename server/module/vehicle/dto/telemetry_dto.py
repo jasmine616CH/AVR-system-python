@@ -1,4 +1,8 @@
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Annotated
+
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+TaskId = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9_-]{1,64}$')] | Annotated[int, Field(ge=0, le=2**63-1)]
 
 
 class Position(BaseModel):
@@ -16,6 +20,20 @@ class Payload(BaseModel):
     speed: float | None = Field(default=None, ge=0)
     mileage: float | None = Field(default=None, ge=0)
     battery: float | None = Field(default=None, ge=0, le=100)
+    task_id: TaskId | None = None
+    lap: int | None = Field(default=None, ge=0, le=2**31-1, validation_alias=AliasChoices('lap', 'current_lap'))
+
+    @model_validator(mode='after')
+    def require_recording_identity_pair(self):
+        if (self.task_id is None) != (self.lap is None):
+            raise ValueError('task_id and lap must be supplied together')
+        return self
+
+
+class CompleteLapRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    task_id: TaskId
+    lap: int = Field(ge=0, le=2**31-1)
 
 
 class TelemetryMessage(BaseModel):

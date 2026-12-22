@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 class Ingestor:
     def __init__(self, settings, store):
         self.settings, self.store = settings, store
+        self.route_recorder = None
         self.queue = queue.Queue(maxsize=settings.queue_size)
         self.pending_bindings = deque()
         self.stopping = threading.Event()
@@ -128,6 +129,8 @@ class Ingestor:
                 while not self.stopping.is_set():
                     try:
                         await self.store.persist(event)
+                        if self.route_recorder is not None:
+                            await self.route_recorder.record(event)
                         self.persisted += 1
                         operation_log(log, ResultCode.TELEMETRY_SAVED, f"count={self.persisted}")
                         if qos and generation == self.generation:

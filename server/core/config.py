@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -18,6 +19,8 @@ class Settings(BaseSettings):
     internal_service_key: str = Field(default="", repr=False)
     vehicle_mqtt_enabled: bool = False
     vehicle_business_write_enabled: bool = True
+    route_csv_enabled: bool = True
+    route_csv_directory: Path = Path(__file__).resolve().parents[2] / 'data' / 'route_csv'
     database_url: str = Field(default="", repr=False)
     redis_url: str = Field(default="", repr=False)
     mqtt_host: str = Field(default="127.0.0.1", min_length=1)

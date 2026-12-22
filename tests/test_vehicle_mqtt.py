@@ -57,6 +57,65 @@ async def wait_until_drained(instance):
     await asyncio.wait_for(drained(), timeout=1)
 
 
+async def test_circle_points_saved_after_db_commit_and_before_qos_ack(ingestor, tmp_path):
+    from server.module.vehicle.service.lap_route_recorder import LapRouteRecorder
+    from test_lap_routes import telemetry
+    instance, client, store, _ = ingestor
+    instance.route_recorder = LapRouteRecorder(tmp_path)
+    incoming = telemetry(ts=NOW)
+    instance.queue.put((incoming, 7, 1, instance.generation))
+    async with consuming(instance):
+        await wait_until_drained(instance)
+    assert (await instance.route_recorder.list("car-1"))[0]["point_count"] == 1
+    client.ack.assert_called_once_with(7, 1)
+    assert store.persist.await_count == 1
+
+
+async def test_failed_database_write_does_not_record_a_point(ingestor, tmp_path):
+    from server.module.vehicle.service.lap_route_recorder import LapRouteRecorder
+    from test_lap_routes import telemetry
+    instance, client, store, _ = ingestor
+    instance.route_recorder = LapRouteRecorder(tmp_path)
+    store.persist.side_effect = RuntimeError("DB offline")
+    instance.queue.put((telemetry(ts=NOW), 7, 1, instance.generation))
+    async with consuming(instance):
+        await asyncio.wait_for(_wait_for_attempt(store), 1)
+    assert await instance.route_recorder.list("car-1") == []
+    client.ack.assert_not_called()
+
+
+async def _wait_for_attempt(store):
+    while not store.persist.await_count:
+        await REAL_SLEEP(.01)
+
+
+async def test_csv_failure_retries_after_db_commit_and_withholds_ack(ingestor, tmp_path):
+    from server.module.vehicle.service.lap_route_recorder import LapRouteRecorder
+    from test_lap_routes import telemetry
+    instance, client, store, _ = ingestor
+    real_recorder = LapRouteRecorder(tmp_path)
+    attempts = []
+    async def record(event):
+        attempts.append(event)
+        if len(attempts) == 1:
+            raise OSError("CSV storage not ready")
+        await real_recorder.record(event)
+    instance.route_recorder = SimpleNamespace(record=record)
+    instance.queue.put((telemetry(ts=NOW), 7, 1, instance.generation))
+    async def retry_sleep(delay):
+        # Check the persistence boundary while disk recording is still failing.
+        assert store.persist.await_count == 1
+        client.ack.assert_not_called()
+        await REAL_SLEEP(0)
+    with patch("server.module.vehicle.service.mqtt_ingestor.asyncio.sleep", side_effect=retry_sleep):
+        async with consuming(instance):
+            await wait_until_drained(instance)
+    assert len(attempts) == 2
+    assert store.persist.await_count == 2
+    assert (await real_recorder.list("car-1"))[0]["point_count"] == 1
+    client.ack.assert_called_once_with(7, 1)
+
+
 def test_client_uses_persistent_session_and_manual_ack(ingestor):
     instance, client, _, factory = ingestor
     assert factory.call_args.kwargs["manual_ack"] is True
